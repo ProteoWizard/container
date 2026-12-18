@@ -23,15 +23,15 @@ ARG RUNTIME_BASE=proteowizard/wine-dotnet:winestaging10.6-net4.8-x64
 # net472: the C++ pwiz-bin tarball, unpacked.
 #
 # net10: the shipping installer -- msconvert is now the managed port.
-# ProteoWizard-WithVendorSdks-Setup carries three things this image needs: the apps, the
-# .NET 10 runtime they are built against, and every Windows vendor SDK pre-extracted into
-# VendorSdkLoader's cache. The cache is what lets the image run with no network at all;
-# without it each SDK is fetched from raw.githubusercontent.com the first time a reader is
-# used, which fails in an offline or air-gapped deployment.
+# ProteoWizard-WithVendorSdks-Setup carries the apps and every Windows vendor SDK
+# pre-extracted into VendorSdkLoader's cache. The cache is what lets the image run with no
+# network at all; without it each SDK is fetched from raw.githubusercontent.com the first
+# time a reader is used, which fails in an offline or air-gapped deployment. The .NET 10
+# runtime is not taken from the installer -- see DOTNET_ROOT below.
 #
 # This stage normalizes both into one fixed layout under /out, so the runtime stage below
-# copies the same three paths whichever flavor was built. It is discarded, which is what
-# keeps the ~104 MB setup EXE out of the shipped image -- an `rm` in a later layer would
+# copies the same two paths whichever flavor was built. It is discarded, which is what
+# keeps the ~90 MB setup EXE out of the shipped image -- an `rm` in a later layer would
 # not reclaim it.
 FROM ${PAYLOAD_BASE} AS payload
 
@@ -46,8 +46,8 @@ RUN apt-get update && \
 # away, so nothing is paid for it in the shipped image.
 COPY . /ctx/
 
-# The dotnet and ProgramData trees are created unconditionally, even when empty, because
-# `COPY --from` of a path that does not exist fails the build. net472 produces neither.
+# The ProgramData tree is created unconditionally, even when empty, because `COPY --from` of
+# a path that does not exist fails the build. net472 does not produce it.
 #
 # net10 install flags: /CURRENTUSER installs per-user so nothing needs elevation, and /DIR
 # overrides Inno's versioned default directory so WINEPATH below does not have to track the
@@ -58,23 +58,28 @@ COPY . /ctx/
 # -- starting a conversion while it is still alive deadlocks the Shimadzu reader.
 #
 # Setup exits 0 on failures that matter here, so the install is gated on the artifacts it
-# has to have produced rather than on its exit code.
+# has to have produced rather than on its exit code. For net10 that includes the runtime
+# DOTNET_ROOT below points at, C:\pwiz\skyline\dotnet.
+#
+# One runtime, not two: a ProteoWizard installer that carries its own runtime in
+# C:\pwiz\dotnet (NETCore and WindowsDesktop, everything Skyline needs) has the Skyline
+# payload's copy replaced by a symlink to it, which wine follows like a directory.
 RUN set -e; \
-    mkdir -p /out/pwiz/skyline "/out/Program Files/dotnet" /out/ProgramData/ProteoWizard; \
+    mkdir -p /out/pwiz/skyline /out/ProgramData/ProteoWizard; \
+    net10=; \
     if ls /ctx/pwiz-bin-windows-*.tar.bz2 >/dev/null 2>&1; then \
         echo "pwiz payload: net472 tarball"; \
         tar xjf /ctx/pwiz-bin-windows-*.tar.bz2 -C /out/pwiz; \
     elif ls /ctx/ProteoWizard-WithVendorSdks-Setup-*.exe >/dev/null 2>&1; then \
         echo "pwiz payload: net10 installer"; \
+        net10=1; \
         exe=$(ls /ctx/ProteoWizard-WithVendorSdks-Setup-*.exe | head -1); \
         timeout -k 10 900 xvfb-run -a wine "$exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART \
             /CURRENTUSER /TASKS= "/DIR=C:\pwiz" < /dev/null; \
         wineserver -k; \
         test -f /wineprefix64/drive_c/pwiz/msconvert.exe; \
-        test -f "/wineprefix64/drive_c/Program Files/dotnet/dotnet.exe"; \
         test -f /wineprefix64/drive_c/ProgramData/ProteoWizard/vendor-cache-root.txt; \
         cp -a /wineprefix64/drive_c/pwiz/. /out/pwiz/; \
-        cp -a "/wineprefix64/drive_c/Program Files/dotnet/." "/out/Program Files/dotnet/"; \
         cp -a /wineprefix64/drive_c/ProgramData/ProteoWizard/. /out/ProgramData/ProteoWizard/; \
     else \
         echo "no pwiz payload in build context: expected pwiz-bin-windows-*.tar.bz2 or ProteoWizard-WithVendorSdks-Setup-*.exe" >&2; \
@@ -83,16 +88,23 @@ RUN set -e; \
     test -f /ctx/SkylineTester.zip; \
     unzip -q /ctx/SkylineTester.zip -d /unz; \
     mv "/unz/SkylineTester Files"/* /out/pwiz/skyline; \
-    rm -rf /unz /out/pwiz/skyline/TestZipFiles /ctx
+    rm -rf /unz /out/pwiz/skyline/TestZipFiles /ctx; \
+    if [ -n "$net10" ]; then \
+        if [ -f /out/pwiz/dotnet/dotnet.exe ]; then \
+            rm -rf /out/pwiz/skyline/dotnet; \
+            ln -s ../dotnet /out/pwiz/skyline/dotnet; \
+        fi; \
+        test -f /out/pwiz/skyline/dotnet/dotnet.exe; \
+        ls /out/pwiz/skyline/dotnet/host/fxr/*/hostfxr.dll >/dev/null; \
+        ls -d /out/pwiz/skyline/dotnet/shared/Microsoft.NETCore.App/10.* >/dev/null; \
+        ls -d /out/pwiz/skyline/dotnet/shared/Microsoft.WindowsDesktop.App/10.* >/dev/null; \
+    fi
 
 
 FROM ${RUNTIME_BASE}
 COPY --from=payload /out/pwiz /wineprefix64/drive_c/pwiz
-# The .NET 10 runtime the installer put in place, then the vendor SDK cache together with
-# the vendor-cache-root.txt marker that points VendorSdkLoader at it. Both are empty in the
-# net472 flavor. JSON form because the source path has a space in it, which the shell form
-# cannot express.
-COPY --from=payload ["/out/Program Files/dotnet", "/wineprefix64/drive_c/Program Files/dotnet"]
+# The vendor SDK cache together with the vendor-cache-root.txt marker that points
+# VendorSdkLoader at it. Empty in the net472 flavor.
 COPY --from=payload /out/ProgramData/ProteoWizard /wineprefix64/drive_c/ProgramData/ProteoWizard
 
 ENV CONTAINER_GITHUB=https://github.com/ProteoWizard/container
@@ -106,12 +118,14 @@ LABEL tags="Metabolomics,Proteomics,MassSpectrometry"
 ENV WINEDEBUG=-all
 ENV WINEPATH="C:\pwiz;C:\pwiz\skyline"
 
-# net10: both payloads are framework-dependent, and both resolve against the one runtime the
-# installer put in place -- so the Skyline payload's own bundled copy in
-# C:\pwiz\skyline\dotnet goes unused. DOTNET_ROOT has to be set explicitly because the
-# runtime's HKLM registration does not survive the stage boundary; only its files are copied.
-# net472: inert, and points at the empty directory the payload stage created.
-ENV DOTNET_ROOT="C:\Program Files\dotnet"
+# net10: both payloads are framework-dependent .NET 10 apps (targeting 10.0.0, so any 10.0.x
+# patch runs them). The image installs no machine-wide runtime. DOTNET_ROOT serves every
+# executable that consults it: all of Skyline, and msconvert from a ProteoWizard installer
+# whose executables look for a global runtime. A ProteoWizard installer that carries its own
+# runtime in C:\pwiz\dotnet writes executables that look only there; the payload stage then
+# links C:\pwiz\skyline\dotnet to that same runtime.
+# net472: inert; nothing reads it.
+ENV DOTNET_ROOT="C:\pwiz\skyline\dotnet"
 
 # Apple Silicon: Rosetta translates x86-64 ELF only, so an i386 process lands on qemu-i386,
 # where wine asserts in anon_mmap_fixed and hangs. While lib/wine/i386-unix exists the `wine`
